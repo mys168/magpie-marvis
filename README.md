@@ -1,7 +1,7 @@
 # 腾讯 Marvis · magpie 供应商插件
 
-> **维护状态：已暂停维护。** 本仓库保持公开，安装与使用不受影响；不再跟进上游变化，不再更新版本。
-> 遇到问题可以先搜索已有 issue，但不保证有回复。
+> **本仓库是本人维护的本地分支。** 基于 0.2.57，按 2026-12-15 的上游实测更新了模型目录
+> （新增混元 4.0 `hy4`、`hy4-flash`，移除已下线的 Claude / GPT）。原上游仓库已暂停维护。
 
 > 非官方插件。Marvis 是腾讯的产品，本插件只是把它自己的模型网关接到 magpie 上，
 > 与腾讯无关。边界见下方「已知边界」。
@@ -15,7 +15,7 @@ OpenCode —— 不用 API key，用你的 **QQ 或微信** 登录。
 
 | | |
 |---|---|
-| **模型** | DeepSeek V4.1 Flash（主路由 + 防降级路由，**两条都能识图**）、DeepSeek V4 Flash、Hy3、Claude Sonnet 4.6、Claude Opus 4.6、GPT-5.4、HY-Vision 2.0 instruct —— 共 8 个模型 |
+| **模型** | DeepSeek V4.1 Flash（主路由 + 防降级路由，**两条都能识图**）、DeepSeek V4 Flash、混元 4.0（`hy4`，思考 + 工具 + 识图）、混元 4.0 Flash（`hy4-flash`）、HY-Vision 2.0 instruct —— 共 6 个模型 |
 | **额度** | 一个号每天 1000 万**计费** token（缓存免费 + 输入输出五折，实际能跑 2000 万～5000 万+） |
 | **流式** | ✅ SSE 逐 token |
 | **思考** | ✅ `reasoning_content` 可见 |

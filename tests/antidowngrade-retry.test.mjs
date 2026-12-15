@@ -111,7 +111,7 @@ test("防降级重试也回 400 3000100 时只试一次并透出 400（绝不死
 })
 
 test("已是 deepseek-v4-pro-external 或非 main-auto 槽位收到 400 3000100 时不触发切换", async () => {
-  for (const model of ["deepseek-v4-1-flash-261017-antidowngrade", "claude-sonnet-4-6"]) {
+  for (const model of ["deepseek-v4-1-flash-261017-antidowngrade", "hy4"]) {
     const s = stubFetch(() => errJson(400, { code: 3000100, msg: "max input token error" }))
     try {
       const req = chatRequest(model)

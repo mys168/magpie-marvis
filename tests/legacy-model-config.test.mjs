@@ -32,6 +32,7 @@ import { mergeModels } from "../src/hooks/config.mjs"
 
 const defaults = staticModels()
 const defaultKeys = Object.keys(defaults).sort()
+const defaultsCount = defaultKeys.length
 
 /** 旧真实槽位：上游仍 200，但不在对外展示目录（TABLE）里 */
 const LEGACY_REAL_SLOTS = ["app-auto", "file-auto", "computer-auto", "browser-auto"]
@@ -100,7 +101,11 @@ test("数组形态：末尾的 app-auto 保留，不被丢弃", () => {
 // ── 3. 不可用 denylist 仍然生效 ───────────────────────────────────
 
 test("denylist：对象形态的 kimi-k2.5 仍被删除", () => {
-  assert.deepEqual([...UNAVAILABLE_MODEL_IDS], ["kimi-k2.5"], "denylist 当前只有 kimi-k2.5")
+  assert.deepEqual(
+    [...UNAVAILABLE_MODEL_IDS],
+    ["kimi-k2.5", "claude-sonnet-4-6", "claude-opus-4-6", "gpt-5.4"],
+    "denylist = kimi（RPC 500）+ 2026-12-15 实测 4130001 的三条",
+  )
   const user = { ...defaults, "kimi-k2.5": legacyModel("kimi-k2.5", 128_000) }
   const merged = mergeModels(defaults, user)
 
@@ -188,11 +193,11 @@ test("mergeModels 输出里 main-auto 只允许出现在 apiId", () => {
   assert.equal(merged["deepseek-v4-1-flash-261017"].apiId, "main-auto", "apiId 才允许是槽位名")
 })
 
-test("staticModels() / providerModels() 仍只有 8 个真实显示模型且 main-auto 不可见", () => {
+test("staticModels() / providerModels() 仍只列出全部真实显示模型且 main-auto 不可见", () => {
   const statics = staticModels()
   const providers = providerModels()
-  assert.equal(Object.keys(statics).length, 8, "对外静态目录仍是 8 条")
-  assert.equal(Object.keys(providers).length, 8, "provider 模型目录仍是 8 条")
+  assert.equal(Object.keys(statics).length, defaultsCount, "对外静态目录条数 = TABLE 条数")
+  assert.equal(Object.keys(providers).length, defaultsCount, "provider 模型目录条数 = TABLE 条数")
   assert.deepEqual(Object.keys(statics).sort(), defaultKeys)
 
   for (const [key, model] of [...Object.entries(statics), ...Object.entries(providers)]) {
@@ -245,10 +250,10 @@ test("用户字段优先：默认条目的用户值保留，没改的字段被�
 
 test("自定义显示名只去掉首尾空白，不退回模型 id", () => {
   const merged = mergeModels(defaults, {
-    hy3: { id: "hy3", name: "  我的模型  " },
+    "my-own-model": { id: "my-own-model", name: "  我的模型  " },
   })
-  assert.equal(merged.hy3.name, "我的模型")
-  assert.equal(merged.hy3.id, "hy3")
+  assert.equal(merged["my-own-model"].name, "我的模型")
+  assert.equal(merged["my-own-model"].id, "my-own-model")
 })
 
 // ── 7. 首尾空白：归一 + 不泄漏槽位名（F1）────────────────────────

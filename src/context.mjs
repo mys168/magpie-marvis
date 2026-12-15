@@ -102,6 +102,13 @@ const TABLE = [
   // 已移除（上游 400 无效模型id / 500 / 空响应，不是我们这边的问题）：
   //   glm-5v-turbo-thinking · claude-opus-4-6-thinking · memory-compress · profile-request-placeholder
   //   kimi-k2.5（500 RPC）· hunyuan-2.0-instruct-20251111（空响应）· venus-vision-llm（→ default）
+  //
+  // ⚠ 2026-12-15 复查：`claude-sonnet-4-6` / `claude-opus-4-6` / `gpt-5.4` 已全部回
+  //   `400 {"code":4130001,"msg":"无效模型id"}`，从目录里移除并进 denylist；
+  //   新增 `hy4`（混元 4.0 思考版）；`hy3-preview-agent-real` 实际服务名已变 `hy4-flash`。
+  //   同一批实测可用但**不入目录**的槽位：`deepseek-v3.2`（→ default，不能识图）、
+  //   `hunyuan-2.0-instruct-20251111`（现能回内容，无 model 字段）、`hy4-flash`（→ deepseek）、
+  //   `search-auto`（→ hunyuan-2.0-instruct-20251111）。
 
   // ── DeepSeek ────────────────────────────────────────────────
   ["main-auto", "deepseek-v4-1-flash-261017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
@@ -121,11 +128,13 @@ const TABLE = [
   ["deepseek-v4-pro-external", "deepseek-v4-1-flash-261017-antidowngrade", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
   ["hy3-preview-agent", "deepseek-v4-flash-ga-260731", 1_000_000, { reasoning: true, tools: true }],
 
-  // ── 其他厂商 ─────────────────────────────────────────────────
-  ["hy3-preview-agent-real", "hy3", 1_000_000, { reasoning: true, tools: true }],
-  ["claude-sonnet-4-6", "claude-sonnet-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["claude-opus-4-6", "claude-opus-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["gpt-5.4", "gpt-5.4-2026-03-05", 1_000_000, { reasoning: true, tools: true, vision: true }],
+  // ── 腾讯混元 ─────────────────────────────────────────────────
+  // 2026-12-15 实测：`hy4` 是混元 4.0 思考版 —— `reasoning_content` 可见、可调工具、可识图，
+  // low / high / max 三挡都 200，响应体 `model` 就是 `hy4`（`hy4-preview` 也落到它）。
+  ["hy4", "hy4", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  // 2026-12-15 实测：这个槽位以前服务 `hy3`，现在响应体回 `hy4-flash`（无独立思考链，
+  // 但支持工具调用与识图）。显示名跟着实际值走。
+  ["hy3-preview-agent-real", "hy4-flash", 1_000_000, { tools: true, vision: true }],
   ["hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000, { vision: true }],
 ]
 
@@ -140,7 +149,20 @@ const TABLE = [
  * 把纯数字 ID 映射回 TABLE 顺序对应的槽位，旧路由继续可用。
  */
 export const MODEL_ALIASES = Object.freeze(
-  Object.fromEntries(TABLE.map(([id], index) => [String(index), id])),
+  Object.fromEntries(
+    // ⚠ 固定成**历史 8 条**槽位，不随 TABLE 增删漂移：
+    //   用户的旧路由里存着 `marvis/4` 这类下标，表一改名次它就指向另一个模型了。
+    [
+      "main-auto",
+      "deepseek-v4-pro-external",
+      "hy3-preview-agent",
+      "hy3-preview-agent-real",
+      "claude-sonnet-4-6",
+      "claude-opus-4-6",
+      "gpt-5.4",
+      "hunyuan-turbos-vision",
+    ].map((id, index) => [String(index), id]),
+  ),
 )
 
 /**
@@ -234,6 +256,11 @@ const LEGACY_DISPLAY_ALIASES = Object.freeze({
   // 0.2.23 / 0.2.24 用过的带中文后缀的显示名。0.2.25 换成纯 ASCII（见 TABLE 里的注释），
   // 已经写好它的路由组不能因此 400。
   "deepseek-v4-1-flash-261017 (防降级)": "deepseek-v4-pro-external",
+  // 0.2.57 及以前 `hy3-preview-agent-real` 的显示名是 `hy3`；2026-12-15 实测该槽位已改成
+  // `hy4-flash`，旧名字继续归一，用户不必改路由。
+  hy3: "hy3-preview-agent-real",
+  // 2026-12-15 上游对这三条回 4130001（无效模型id）；旧显示名也归一过去，让 denylist 拦得住。
+  "gpt-5.4-2026-03-05": "gpt-5.4",
 })
 
 /** 真实模型名 → 上游接受的槽位名 */
@@ -253,7 +280,15 @@ export function canonicalModelId(model) {
 }
 
 /** 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。 */
-export const UNAVAILABLE_MODEL_IDS = Object.freeze(["kimi-k2.5"].map((id) => id.trim().toLowerCase()))
+export const UNAVAILABLE_MODEL_IDS = Object.freeze(
+  [
+    "kimi-k2.5", // 500 5104002 RPC 报错
+    // 2026-12-15 实测：这三条上游全部回 400 {"code":4130001,"msg":"无效模型id"}
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "gpt-5.4",
+  ].map((id) => id.trim().toLowerCase()),
+)
 
 /**
  * 模型是否属于明确的不可用名单。

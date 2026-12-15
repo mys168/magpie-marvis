@@ -22,7 +22,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { loaderHook, DEFAULT_MODEL } from "../src/hooks/loader.mjs"
-import { DISPLAY_BY_SLOT, MODEL_ALIASES } from "../src/context.mjs"
+import { DISPLAY_BY_SLOT, MODEL_ALIASES, isUnavailableModel } from "../src/context.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 
@@ -220,9 +220,9 @@ test("上游只说「无效模型id」没有业务码时也归入 404（fetch �
 // ④ TABLE 8 条 + 旧数字 0..7 不回归；main-auto 仍是内部槽位
 // ─────────────────────────────────────────────────────────────
 
-test("TABLE 8 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", async () => {
-  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 8)
-  assert.equal(Object.keys(MODEL_ALIASES).length, 8)
+test("TABLE 全部槽位 / 显示名 / 旧下标 0..7 放行且出网", async () => {
+  assert.equal(Object.keys(DISPLAY_BY_SLOT).length, 6, "2026-12-15 目录：6 条真实可用模型")
+  assert.equal(Object.keys(MODEL_ALIASES).length, 8, "旧下标固定 8 条，不随目录增删漂移")
   assert.equal(DEFAULT_MODEL, "main-auto", "main-auto 仍是内部槽位")
   assert.notEqual(DISPLAY_BY_SLOT["main-auto"], "main-auto", "卡片显示名仍是真实模型名")
 
@@ -231,6 +231,7 @@ test("TABLE 8 条槽位 / 显示名 / 旧下标 0..7 全部放行且出网", asy
     cases.push([slot, slot], [display, slot])
   }
   for (const [index, slot] of Object.entries(MODEL_ALIASES)) {
+    if (isUnavailableModel(slot)) continue // claude / gpt 旧下标已下线，由 denylist 本地 404 覆盖
     cases.push([index, slot])
   }
 
