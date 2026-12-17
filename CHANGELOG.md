@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.59 — 2026-12-17
+
+**修（4100404 风控自愈：纯 JS 申请 qimei36 + 本地 uskey 现签 + 风控自动换码重试）**
+
+- 新增纯 JS 的 `qimei36` 申请与 `uskey` 本地签发（`local-uskey.mjs` / `qimei-client.mjs` / `qimei-*.mjs` / `qimei-default.json`），按账号缓存并持久化到 `marvis-qimei-cache.json`
+- `loaderHook` 遇到上游 `4100404` 风控拦截时，自动为当前账号轮换一枚新的 `qimei36` 并重新签发匹配新设备码的 `uskey` 重试一次；持续被拦才返回 `503 risk_blocked`
+- 每次请求前重新读取最新账号凭据，避免续期后的 token 被旧闭包缓存
+- 更新 4100404 文案，移除过时的「uskey 用完了」说法
+
 ## 0.2.58 — 2026-12-15
 
 **改（上游模型目录：新增混元 4.0，移除已下线的 Claude / GPT）**

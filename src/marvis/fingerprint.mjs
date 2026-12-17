@@ -16,9 +16,12 @@
 import { randomBytes } from "node:crypto"
 import { execFileSync } from "node:child_process"
 import { createRequire } from "node:module"
-import { existsSync, readdirSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { mintUskey } from "./local-uskey.mjs"
+import { generateQimei } from "./qimei-client.mjs"
 
 const require = createRequire(import.meta.url)
 
@@ -192,3 +195,196 @@ export function fingerprintHint() {
     ? "使用 native/ 里的 Beacon SDK 现签设备指纹"
     : "本地生成设备指纹（无需 native/ 目录）"
 }
+
+// ── 纯 JS 设备指纹（qimei36）申请、缓存与 4100404 自动轮换 ─────────────────
+
+const qimeiCache = new Map()
+const inFlightEnsure = new Map()
+const inFlightRotate = new Map()
+let customQimeiGenerator = null
+
+/** 仅测试用：注入自定义 qimei36 生成器 */
+export function setQimeiGeneratorForTest(fn) {
+  customQimeiGenerator = typeof fn === "function" ? fn : null
+}
+
+/** 仅测试用：清空内存缓存与单飞表 */
+export function clearQimeiCacheForTest() {
+  qimeiCache.clear()
+  inFlightEnsure.clear()
+  inFlightRotate.clear()
+}
+
+function qimeiCacheFile() {
+  const dir =
+    process.env.MAGPIE_CONFIG ||
+    (process.env.XDG_CONFIG_HOME
+      ? join(process.env.XDG_CONFIG_HOME, "magpie")
+      : join(homedir(), ".config", "magpie"))
+  return join(dir, "marvis-qimei-cache.json")
+}
+
+function loadQimeiCache() {
+  if (process.env.NODE_TEST_CONTEXT) return
+  try {
+    const data = JSON.parse(readFileSync(qimeiCacheFile(), "utf8"))
+    for (const [openid, rec] of Object.entries(data || {})) {
+      const q = rec && typeof rec === "object" ? rec.qimei36 : rec
+      if (typeof q === "string" && /^[0-9a-f]{36}$/i.test(q)) {
+        qimeiCache.set(openid, q.toLowerCase())
+      }
+    }
+  } catch {
+    /* 没有缓存文件是正常情况 */
+  }
+}
+
+function saveQimeiCache() {
+  if (process.env.NODE_TEST_CONTEXT) return
+  try {
+    const data = {}
+    for (const [openid, q] of qimeiCache) {
+      data[openid] = { qimei36: q, at: new Date().toISOString() }
+    }
+    const file = qimeiCacheFile()
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = `${file}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 })
+    renameSync(tmp, file)
+  } catch {
+    /* 写不进去不阻塞请求 */
+  }
+}
+
+function localQimeiEnabled() {
+  if (customQimeiGenerator) return true
+  if (process.env.MARVIS_LOCAL_QIMEI === "0") return false
+  if (process.env.NODE_TEST_CONTEXT) return false
+  return true
+}
+
+let _qimeiConfig
+function qimeiConfig() {
+  if (_qimeiConfig !== undefined) return _qimeiConfig
+  try {
+    _qimeiConfig = JSON.parse(readFileSync(new URL("./qimei-default.json", import.meta.url), "utf8"))
+  } catch {
+    _qimeiConfig = null
+  }
+  return _qimeiConfig
+}
+
+function randomUnicastMac() {
+  const b = randomBytes(6)
+  b[0] = (b[0] & 0xfe) | 0x02
+  return [...b].map((x) => x.toString(16).padStart(2, "0")).join(":")
+}
+
+function openidOfBusInfo(busInfo) {
+  const m = /(?:^|&)originOpenID=([^&\s]+)/.exec(String(busInfo || ""))
+  return m ? m[1] : ""
+}
+
+function validQimei(q, exclude = "") {
+  if (typeof q !== "string") return ""
+  const low = q.trim().toLowerCase()
+  if (!/^[0-9a-f]{36}$/.test(low)) return ""
+  if (exclude && low === String(exclude).trim().toLowerCase()) return ""
+  return low
+}
+
+async function fetchFreshQimei({ budgetMs = 10_000, exclude = "" } = {}) {
+  const deadline = Date.now() + Math.max(2000, Number(budgetMs) || 10_000)
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const left = deadline - Date.now()
+    if (left <= 1500) break
+    try {
+      if (customQimeiGenerator) {
+        const q = validQimei(await customQimeiGenerator(), exclude)
+        if (q) return q
+      } else {
+        const cfg = qimeiConfig()
+        if (!cfg) break
+        const res = await generateQimei(randomUnicastMac(), cfg, {
+          timeoutMs: Math.min(6000, Math.max(1500, left)),
+        })
+        const q = validQimei(res?.qimei36, exclude)
+        if (q) return q
+      }
+    } catch {
+      /* retry within budget */
+    }
+    const waitMs = Math.min(500 + attempt * 500, Math.max(0, deadline - Date.now() - 1500))
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs))
+  }
+  return ""
+}
+
+/**
+ * 取「同源 qimei36 + 按 bus_info 现签的 uskey」。
+ * 优先使用纯 JS 申请并缓存的 qimei36 + 本地 mintUskey；不可用时回退旧路径。
+ */
+export async function pairOf(busInfo, opts = {}) {
+  const openid = String(opts.openid || openidOfBusInfo(busInfo) || "")
+  const businessId = opts.businessId ?? "7800255"
+  if (busInfo && openid && localQimeiEnabled()) {
+    let qimei = qimeiCache.get(openid) || ""
+    if (!qimei) {
+      let p = inFlightEnsure.get(openid)
+      if (!p) {
+        p = fetchFreshQimei({ budgetMs: opts.budgetMs ?? 10_000 })
+          .then((fresh) => {
+            if (fresh) {
+              qimeiCache.set(openid, fresh)
+              saveQimeiCache()
+            }
+            return fresh
+          })
+          .finally(() => {
+            inFlightEnsure.delete(openid)
+          })
+        inFlightEnsure.set(openid, p)
+      }
+      qimei = await p
+    }
+    if (qimei) {
+      try {
+        const uskey = mintUskey(qimei, busInfo)
+        if (uskey) return { qimei36: qimei, uskey }
+      } catch {
+        qimeiCache.delete(openid)
+      }
+    }
+  }
+  return { qimei36: qimei36(), uskey: uskeyOf(businessId, busInfo) }
+}
+
+/**
+ * 遇到 4100404 风控时自动为该账号轮换一枚新的 qimei36 并落盘。
+ */
+export async function rotateQimei(openid, { failedQimei = "", budgetMs = 10_000 } = {}) {
+  const id = String(openid || "")
+  if (!id || !localQimeiEnabled()) return ""
+  const current = qimeiCache.get(id) || ""
+  if (failedQimei && current && current.toLowerCase() !== String(failedQimei).trim().toLowerCase()) {
+    return current
+  }
+  let p = inFlightRotate.get(id)
+  if (!p) {
+    p = fetchFreshQimei({ budgetMs, exclude: failedQimei || current })
+      .then((next) => {
+        if (next) {
+          qimeiCache.set(id, next)
+          saveQimeiCache()
+        }
+        return next
+      })
+      .finally(() => {
+        inFlightRotate.delete(id)
+      })
+    inFlightRotate.set(id, p)
+  }
+  return (await p) || ""
+}
+
+loadQimeiCache()

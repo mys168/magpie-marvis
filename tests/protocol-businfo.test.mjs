@@ -5,6 +5,8 @@ import assert from "node:assert/strict"
 
 import { buildBusInfo, newTrackingId, marvisExt, llmHeaders } from "../src/marvis/protocol.mjs"
 import { loaderHook } from "../src/hooks/loader.mjs"
+import { mintUskey } from "../src/marvis/local-uskey.mjs"
+import { setQimeiGeneratorForTest, clearQimeiCacheForTest } from "../src/marvis/fingerprint.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 
@@ -53,8 +55,8 @@ test("newTrackingId 生成合法的 conv_ / resp_ 追踪 ID", () => {
   assert.notEqual(conv, newTrackingId("conv"))
 })
 
-test("llmHeaders 自动补齐非空会话/响应 ID、Requestid 与 originOpenID", () => {
-  const headers = llmHeaders(
+test("llmHeaders 自动补齐非空会话/响应 ID、Requestid 与 originOpenID", async () => {
+  const headers = await llmHeaders(
     {
       openid: "openid_test",
       accessToken: "mv_test",
@@ -78,8 +80,8 @@ test("llmHeaders 自动补齐非空会话/响应 ID、Requestid 与 originOpenID
   assert.ok(typeof ext.uskey === "string" && ext.uskey.length > 0)
 })
 
-test("marvisExt 显式传入 busInfo 仍受支持", () => {
-  const raw = marvisExt(
+test("marvisExt 显式传入 busInfo 仍受支持", async () => {
+  const raw = await marvisExt(
     { openid: "o1", guid: "g1" },
     { nonce: "n1", busInfo: "nonce=n1&originOpenID=o1" },
   )
@@ -186,5 +188,94 @@ test("403 兜底重试若返回 4130001 无效模型id，应归类为 404 model_
     assert.equal(body.error.code, "model_unavailable")
   } finally {
     globalThis.fetch = realFetch
+  }
+})
+
+test("mintUskey 对 36 位十六进制 qimei36 + busInfo 生成 504 字符 uskey", () => {
+  const q = "ae4d11adae8bf584ed1aed8730001911ac06"
+  const bus = "marvisAgentTag=main&marvisScene=agent_chat&model=main-auto&nonce=n1&originOpenID=o1"
+  const u1 = mintUskey(q, bus)
+  const u2 = mintUskey(q, bus)
+  assert.equal(u1.length, 504)
+  assert.equal(u2.length, 504)
+  assert.notEqual(u1, u2)
+})
+
+test("loaderHook 遇到 4100404 自动轮换 qimei36 并重签 uskey 重试一次后成功", async () => {
+  const realFetch = globalThis.fetch
+  const calls = []
+  let qSeq = 0
+  setQimeiGeneratorForTest(async () => {
+    qSeq += 1
+    return String(qSeq).padStart(36, "a")
+  })
+  clearQimeiCacheForTest()
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init })
+    if (calls.length === 1) {
+      return new Response(JSON.stringify({ code: 4100404, msg: "客户端通用错误:请求被风控拦截" }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    return new Response(JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "ok" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })
+  }
+  try {
+    const input = { magpie: { option: () => undefined } }
+    const describe = await loaderHook(input, {})(async () => AUTH)
+    const res = await describe.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "main-auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(calls.length, 2)
+    const e1 = JSON.parse(calls[0].init.headers["Ual-Access-MarvisExt"])
+    const e2 = JSON.parse(calls[1].init.headers["Ual-Access-MarvisExt"])
+    assert.notEqual(e1.qimei36, e2.qimei36, "风控重试必须使用轮换后的新 qimei36")
+    assert.notEqual(e1.uskey, e2.uskey, "新 qimei36 必须重签新的 uskey")
+    assert.equal(e2.uskey.length, 504)
+  } finally {
+    globalThis.fetch = realFetch
+    setQimeiGeneratorForTest(null)
+    clearQimeiCacheForTest()
+  }
+})
+
+test("loaderHook 遇到持续 4100404 只轮换一次后返回 503 risk_blocked", async () => {
+  const realFetch = globalThis.fetch
+  let count = 0
+  let qSeq = 0
+  setQimeiGeneratorForTest(async () => {
+    qSeq += 1
+    return String(qSeq).padStart(36, "b")
+  })
+  clearQimeiCacheForTest()
+  globalThis.fetch = async () => {
+    count += 1
+    return new Response(JSON.stringify({ code: 4100404, msg: "客户端通用错误:请求被风控拦截" }), {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    })
+  }
+  try {
+    const input = { magpie: { option: () => undefined } }
+    const describe = await loaderHook(input, {})(async () => AUTH)
+    const res = await describe.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "main-auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(count, 2, "只允许自动换设备码重试一次")
+    assert.equal(res.status, 503)
+    const out = await res.json()
+    assert.equal(out.error.code, "risk_blocked")
+  } finally {
+    globalThis.fetch = realFetch
+    setQimeiGeneratorForTest(null)
+    clearQimeiCacheForTest()
   }
 })

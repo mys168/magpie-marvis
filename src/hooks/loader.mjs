@@ -11,6 +11,7 @@
 
 import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
+import { rotateQimei } from "../marvis/fingerprint.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 
@@ -356,8 +357,8 @@ function credsOf(auth) {
 export function loaderHook(input, options = {}) {
   return async (getAuth) => {
     const auth = await getAuth()
-    const creds = credsOf(auth)
-    if (!creds.accessToken || !creds.openid) {
+    const initialCreds = credsOf(auth)
+    if (!initialCreds.accessToken || !initialCreds.openid) {
       return {}
     }
 
@@ -381,11 +382,19 @@ export function loaderHook(input, options = {}) {
          * 403 兜底重试若复用上一次的 uskey，会直接撞风控（`risk_blocked`），
          * 看起来像另一个故障，排查时会被带偏。
          */
+        let creds = initialCreds
+        try {
+          const fresh = credsOf(await getAuth())
+          if (fresh.accessToken && fresh.openid) creds = fresh
+        } catch {
+          /* keep initialCreds */
+        }
+
         let requestModel = ""
         const callUpstream = async (payload, model = requestModel) => {
           let headers
           try {
-            headers = llmHeaders(creds, {
+            headers = await llmHeaders(creds, {
               scene: "agent_chat",
               agentTag: "main",
               reqScene: 0,
@@ -393,6 +402,12 @@ export function loaderHook(input, options = {}) {
             })
           } catch (err) {
             throw new HeaderUnavailable(err?.message ?? String(err))
+          }
+          let usedQimei = ""
+          try {
+            usedQimei = String(JSON.parse(headers["Ual-Access-MarvisExt"] || "{}").qimei36 || "")
+          } catch {
+            usedQimei = ""
           }
           // 保留调用方传的 stream / 业务体，只换鉴权头。
           // ⚠ 必须**按小写判重**：magpie 传进来的头是普通对象、键的大小写不固定
@@ -424,7 +439,8 @@ export function loaderHook(input, options = {}) {
             delete merged["content-encoding"]
             delete merged["Content-Encoding"]
           }
-          return fetch(url, { ...init, body: payload, headers: merged })
+          const response = await fetch(url, { ...init, body: payload, headers: merged })
+          return { response, usedQimei }
         }
 
         /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type */
@@ -463,13 +479,13 @@ export function loaderHook(input, options = {}) {
             })
           }
           if (RISK_BLOCK.test(errText)) {
-            // 风控可重试：换新 uskey 就能过，交给宿主重试
+            // 风控可重试：先自动换设备码（qimei36）并重签 uskey 重试一次，仍被拦再交给宿主
             return errorResponse(
               503,
               "risk_blocked",
-              "上游风控拦截：这是 Marvis 按**设备指纹 / 出口**判的风控（不是登录失效、也不是密钥错）。"
-                + "偶发一次通常是 uskey 用完了，宿主重试一次就过；**如果连续每次都是这句**，说明这台机器/这个出口被盯上了 ——"
-                + "停几分钟、别并发打，或换个网络出口（换账号没用：实测同一设备的 4 个账号一起被拦）。"
+              "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口判的风控（不是登录失效、也不是密钥错）。"
+                + "插件已尝试自动轮换设备码并重签 uskey 重试；如果连续每次都是这句，说明这台机器 / 出口被盯上了 —— "
+                + "停几分钟、别并发打，或换个网络出口（换账号没用：实测同一设备的多个账号会一起被拦）。"
                 + `原始返回：${errText.slice(0, 300)}`,
             )
           }
@@ -566,12 +582,16 @@ export function loaderHook(input, options = {}) {
         let activeModel = requestModel
         let triedFirstLine = false
         let triedAntidowngrade = false
+        let triedRotateQimei = false
+        let usedQimei = ""
         let previousFailure = null
 
         while (true) {
           let response
           try {
-            response = await callUpstream(activeBody, activeModel)
+            const out = await callUpstream(activeBody, activeModel)
+            response = out.response
+            usedQimei = out.usedQimei
           } catch (err) {
             if (previousFailure) return previousFailure
             if (err instanceof HeaderUnavailable) {
@@ -604,6 +624,15 @@ export function loaderHook(input, options = {}) {
               previousFailure = classified
               activeJson = next
               activeBody = JSON.stringify(next)
+              continue
+            }
+          }
+
+          if (RISK_BLOCK.test(text) && !triedRotateQimei) {
+            triedRotateQimei = true
+            const nextQimei = await rotateQimei(creds.openid, { failedQimei: usedQimei, budgetMs: 10_000 })
+            if (nextQimei) {
+              previousFailure = classified
               continue
             }
           }

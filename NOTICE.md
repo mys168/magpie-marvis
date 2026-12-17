@@ -37,4 +37,10 @@
 - `magpie-loomy-auth` — https://github.com/MYCF711/magpie-loomy-auth
   - `tests/mount.test.mjs`：入口唯一函数导出 / 九钩子 / config / loader / usage 的挂载测试结构（`tests/mount.test.mjs`）
 
+## 社区 Marvis 插件
+
+- `try2223/magpie-marvis-2api` — https://github.com/try2223/magpie-marvis-2api
+  - 许可：MIT
+  - 吸收内容：`src/marvis/local-uskey.mjs`、`src/marvis/qimei-client.mjs`、`src/marvis/qimei-default.json`、`src/marvis/qimei-packet.mjs`、`src/marvis/qimei-protocol.mjs`、`src/marvis/qimei-sign.mjs`、`src/marvis/qimei-wire.mjs`（原始算法来自 MiraiHub，Copyright (c) 2026 HanHan666666，MIT 许可）
+
 以上项目的版权归各自作者所有，按 MIT 许可使用。本项目自身同样以 MIT 许可发布，完整许可正文见 `LICENSE`。

@@ -84,7 +84,7 @@ function accounts() {
 async function servedModel(acct, slot) {
   const res = await fetch(`${BASE_V1}/chat/completions`, {
     method: "POST",
-    headers: llmHeaders(acct, { scene: "agent_chat", agentTag: "main", reqScene: 0, model: slot }),
+    headers: await llmHeaders(acct, { scene: "agent_chat", agentTag: "main", reqScene: 0, model: slot }),
     body: JSON.stringify({
       model: slot,
       stream: true,

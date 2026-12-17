@@ -13,7 +13,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { release } from "node:os"
 import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, BASE } from "../context.mjs"
-import { uskeyOf, qimei36 } from "./fingerprint.mjs"
+import { uskeyOf, qimei36, pairOf } from "./fingerprint.mjs"
 
 const CLIENT_VERSION = "1.60.3400.795"
 /** 星迹协议 uskey 使用的业务 ID（MarvisAgent `client_env.uskey.busiid`） */
@@ -67,9 +67,7 @@ export function buildBusInfo(ctx = {}) {
  * @param {{ agentTag?: string, scene?: string, conversationId?: string, responseId?: string, model?: string, nonce?: string, reqScene?: number, busInfo?: string }} [opts]
  * @returns {string} 紧凑 JSON（不能有空格，服务端按原文字符串校验）
  */
-export function marvisExt(acct, opts = {}) {
-  // qimei36 要求与设备一致：拿不到真值就整条字段不发，不要用占位值代替。
-  const qimei = qimei36()
+export async function marvisExt(acct, opts = {}) {
   const nonce = opts.nonce || randomUUID()
   const busInfo =
     opts.busInfo ??
@@ -82,12 +80,15 @@ export function marvisExt(acct, opts = {}) {
       nonce,
       originOpenId: acct.openid,
     })
+  const pair = await pairOf(busInfo, { openid: acct.openid, businessId: USKEY_BUSIID })
+  const qimei = pair.qimei36 || qimei36()
+  const uskey = pair.uskey || uskeyOf(USKEY_BUSIID, busInfo)
   return JSON.stringify({
     ...(qimei ? { qimei36: qimei } : {}),
     osVersion: osVersionString(),
     guid: acct.guid ?? "",
     ...(acct.openid ? { originOpenID: acct.openid } : {}),
-    uskey: uskeyOf(USKEY_BUSIID, busInfo),
+    uskey,
     nonce,
     reqScene: opts.reqScene ?? 0,
     taskType: "user",
@@ -103,13 +104,13 @@ export function marvisExt(acct, opts = {}) {
  * @param {{ scene?: string, agentTag?: string, conversationId?: string, responseId?: string, model?: string, nonce?: string, reqScene?: number }} [opts]
  * @returns {Record<string, string>}
  */
-export function llmHeaders(acct, opts = {}) {
+export async function llmHeaders(acct, opts = {}) {
   const agentTag = opts.agentTag ?? "main"
   const scene = opts.scene ?? "agent_chat"
   const conversationId = opts.conversationId || newTrackingId("conv")
   const responseId = opts.responseId || newTrackingId("resp")
   const nonce = opts.nonce || randomUUID()
-  const ext = marvisExt(acct, {
+  const ext = await marvisExt(acct, {
     agentTag,
     scene,
     conversationId,
