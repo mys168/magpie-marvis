@@ -1,4 +1,4 @@
-// tests/loader-model-support.test.mjs —— 模型不可用名单闸（只拦明确不可用的模型）
+﻿// tests/loader-model-support.test.mjs —— 模型不可用名单闸（只拦明确不可用的模型）
 //
 // 事故现场：手工配置或陈旧路由里写着 `marvis/kimi-k2.5`（上游稳定 5104002 RPC 500）——
 // 这不是 401/403/404，宿主把它当**可重试的上游故障**，同一个请求连打 8 次才放弃，
@@ -564,7 +564,7 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
 //   mode=always  每个请求都把首行换成 text
 // ─────────────────────────────────────────────────────────────
 
-test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才报 content_filtered", async () => {
+test("默认 blocked：403 后先把 system 降级成 user 重试一次，第二次仍 403 才报 content_filtered", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
@@ -575,12 +575,13 @@ test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 2, "被拦之后要重试一次（一次原样、一次兜底）")
+    assert.equal(s.calls.length, 2, "被拦之后要重试一次（一次原样、一次把 system 降级成 user）")
     const retried = JSON.parse(s.calls[1].init.body)
+    assert.equal(retried.messages[0].role, "user", "2026-12-29 起上游拦任何非空 system，降级成 user 才放行")
     assert.equal(
       retried.messages[0].content,
-      "You are Marvis, Tencent's AI assistant.\nExtra line stays.",
-      "兜底句不含任何 agent 产品名；第二行原样保留",
+      "You are Claude Code, Anthropic's official CLI for Claude.\nExtra line stays.\n\nping",
+      "system 正文原样并进第一条 user 消息",
     )
     assert.equal(res.status, 403)
     assert.equal((await res.json()).error.code, "content_filtered", "两次都被拦时才给诊断")
@@ -606,7 +607,8 @@ test("默认 blocked：重试成功时直接把 200 交给宿主（用户看不�
     assert.equal(res.status, 200)
     assert.equal(s.calls.length, 2)
     const retried = JSON.parse(s.calls[1].init.body)
-    assert.equal(retried.messages[0].content, "You are Marvis, Tencent's AI assistant.", "自定义首句救不了时，换兜底句")
+    assert.equal(retried.messages[0].role, "user", "system 被降级成 user 消息后放行")
+    assert.equal(retried.messages[0].content, "You are Claude, my buddy.\n\nping")
   } finally {
     s.restore()
   }
@@ -629,7 +631,7 @@ test("200 时任何身份句都不改写（插件不再猜等价句）", async (
   }
 })
 
-test("403 时首行已经是用户那句 → 不重试（只打一次）", async () => {
+test("403 且首行已经是用户那句 → 仍做一次 system→user 降级重试，首行兜底跳过", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
@@ -638,7 +640,8 @@ test("403 时首行已经是用户那句 → 不重试（只打一次）", async
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 1, "首行已经是那句了，重试也一样被拦，不再白打一次")
+    assert.equal(s.calls.length, 2, "降级重试一次；首行兜底因已经是那句而跳过")
+    assert.equal(JSON.parse(s.calls[1].init.body).messages[0].role, "user")
   } finally {
     s.restore()
   }
@@ -735,7 +738,7 @@ test("first_line_always 也覆盖 /v1/responses 的顶层 instructions", async (
   }
 })
 
-test("403 兜底也认顶层 system：换掉首行重试一次", async () => {
+test("403 降级也认顶层 system：把 system 并进第一条 user 重试一次", async () => {
   let n = 0
   const s = stubFetch(() => {
     n += 1
@@ -751,7 +754,10 @@ test("403 兜底也认顶层 system：换掉首行重试一次", async () => {
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 200, "第二次成功就把 200 交给宿主")
     assert.equal(s.calls.length, 2)
-    assert.equal(JSON.parse(s.calls[1].init.body).system, "You are Marvis, Tencent's AI assistant.\nSecond line stays.")
+    const sent = JSON.parse(s.calls[1].init.body)
+    assert.equal(sent.system, undefined, "顶层 system 已降级移除")
+    assert.equal(sent.messages[0].role, "user")
+    assert.equal(sent.messages[0].content, "You are Claude Code.\nSecond line stays.\n\nping")
   } finally {
     s.restore()
   }
@@ -793,7 +799,7 @@ test("选项是新形状 { text } 时照读（设置页那个 JSON 框只留一�
   }
 })
 
-test("text 留空 / 选项形状不对 → 用内置兜底句，绝不让请求失败", async () => {
+test("text 留空 / 选项形状不对 → 仍能降级 system 重试成功，绝不让请求失败", async () => {
   const cases = [
     {},
     { firstLine: {} },
@@ -816,7 +822,8 @@ test("text 留空 / 选项形状不对 → 用内置兜底句，绝不让请求�
       req.init.body = JSON.stringify(body)
       const res = await (await loaderOf(options)).fetch(req.url, req.init)
       assert.equal(res.status, 200, `配置写错也要能跑：${JSON.stringify(options)}`)
-      assert.equal(JSON.parse(s.calls[1].init.body).messages[0].content, "You are Marvis, Tencent's AI assistant.")
+      assert.equal(JSON.parse(s.calls[1].init.body).messages[0].role, "user")
+      assert.equal(JSON.parse(s.calls[1].init.body).messages[0].content, "You are Claude, my buddy.\n\nping")
     } finally {
       s.restore()
     }

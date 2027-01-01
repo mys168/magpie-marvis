@@ -6,7 +6,12 @@ import assert from "node:assert/strict"
 
 import { providerModels, staticModels } from "../src/context.mjs"
 import { loaderHook } from "../src/hooks/loader.mjs"
-import { InvalidImageError, normalizeMessages } from "../src/marvis/images.mjs"
+import {
+  InvalidImageError,
+  PRUNED_IMAGE_PLACEHOLDER,
+  normalizeMessages,
+  pruneHistoricalImages,
+} from "../src/marvis/images.mjs"
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zq3cAAAAASUVORK5CYII="
 const DATA_URI = `data:image/png;base64,${PNG}`
@@ -311,4 +316,138 @@ test("解析结果全是保留地址时仍然拒（SSRF 面不变）", async () 
     InvalidImageError,
   )
   assert.equal(calls.length, 0)
+})
+
+function bigPngDataUri(rawBytes) {
+  const header = Buffer.from(PNG, "base64")
+  const payload = Buffer.alloc(rawBytes, 0x41)
+  return `data:image/png;base64,${Buffer.concat([header, payload]).toString("base64")}`
+}
+
+test("pruneHistoricalImages：总大小未超阈值时原样返回原数组引用", () => {
+  const messages = [
+    { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(100) } }] },
+    { role: "tool", tool_call_id: "c1", content: [{ type: "image_url", image_url: { url: "data:image/png;base64," + "B".repeat(100) } }] },
+  ]
+  const out = pruneHistoricalImages(messages, { triggerBytes: 500, targetBytes: 300 })
+  assert.equal(out, messages)
+})
+
+test("pruneHistoricalImages：多轮超限只保留连续最新历史并保留 tool_call_id 与消息顺序", () => {
+  const mk = (ch) => `data:image/png;base64,${ch.repeat(100)}` // 122 bytes each
+  const img1 = mk("1")
+  const img2 = mk("2")
+  const img3 = mk("3")
+  const img4 = mk("4")
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "m0" }, { type: "image_url", image_url: { url: img1 } }] },
+    { role: "tool", tool_call_id: "call_1", content: [{ type: "image_url", image_url: { url: img2 } }] },
+    { role: "user", content: [{ type: "text", text: "m2" }] },
+    { role: "tool", tool_call_id: "call_2", content: [{ type: "image_url", image_url: { url: img3 } }] },
+    { role: "user", content: [{ type: "image_url", image_url: { url: img4 } }] },
+  ]
+  // total = 488 > 350; target = 260 fits img4 (122) + img3 (122) = 244, stops before img2
+  const out = pruneHistoricalImages(messages, { triggerBytes: 350, targetBytes: 260 })
+  assert.equal(out.length, 5)
+  assert.equal(out[2], messages[2], "无图消息应保留原引用")
+  assert.deepEqual(out[0].content[0], { type: "text", text: "m0" })
+  assert.deepEqual(out[0].content[1], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER })
+  assert.equal(out[1].tool_call_id, "call_1")
+  assert.deepEqual(out[1].content, [{ type: "text", text: PRUNED_IMAGE_PLACEHOLDER }])
+  assert.equal(out[3].tool_call_id, "call_2")
+  assert.equal(out[3].content[0].image_url.url, img3)
+  assert.equal(out[4].content[0].image_url.url, img4)
+})
+
+test("pruneHistoricalImages：最新带图消息内的多张附件在 triggerBytes 内全部保留", () => {
+  const mk = (ch) => `data:image/png;base64,${ch.repeat(100)}` // 122 bytes each
+  const oldImg = mk("0")
+  const latestA = mk("a")
+  const latestB = mk("b")
+  const latestC = mk("c")
+  const messages = [
+    { role: "user", content: [{ type: "image_url", image_url: { url: oldImg } }] },
+    {
+      role: "user",
+      content: [
+        { type: "image_url", image_url: { url: latestA } },
+        { type: "image_url", image_url: { url: latestB } },
+        { type: "image_url", image_url: { url: latestC } },
+      ],
+    },
+  ]
+  // total = 488 > 400; target = 200 (< 366), latest message sum 366 <= 400 -> keep all 3 latest, prune oldImg
+  const out = pruneHistoricalImages(messages, { triggerBytes: 400, targetBytes: 200 })
+  assert.deepEqual(out[0].content, [{ type: "text", text: PRUNED_IMAGE_PLACEHOLDER }])
+  assert.equal(out[1].content[0].image_url.url, latestA)
+  assert.equal(out[1].content[1].image_url.url, latestB)
+  assert.equal(out[1].content[2].image_url.url, latestC)
+})
+
+test("pruneHistoricalImages：单张大于 triggerBytes 的合法图片不裁剪；超过 20 MiB 仍报 InvalidImageError", async () => {
+  const singleOver4M = bigPngDataUri(4 * 1024 * 1024)
+  assert.ok(singleOver4M.length > 4 * 1024 * 1024)
+  const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url: singleOver4M } }] }]
+  assert.equal(pruneHistoricalImages(messages), messages)
+
+  const huge = "A".repeat(Math.ceil((20 * 1024 * 1024) / 3) * 4 + 8)
+  await assert.rejects(
+    () => normalizeMessages([{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${huge}` } }] }]),
+    InvalidImageError,
+  )
+})
+
+test("loader：超过 4 MiB 的多轮历史图片会自动裁剪并移除旧 content-length", async () => {
+  const calls = []
+  const real = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    calls.push({ url: String(input), init })
+    return new Response(JSON.stringify({ id: "chatcmpl-pruned", choices: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })
+  }
+  try {
+    // 每张约 1.13 MB data URI，4 张共约 4.52 MB > 4 MiB；裁剪后保留最新 2 张（约 2.26 MB <= 2.5 MiB）
+    const img1 = bigPngDataUri(850_000)
+    const img2 = bigPngDataUri(850_000)
+    const img3 = bigPngDataUri(850_000)
+    const img4 = bigPngDataUri(850_000)
+    const originalBody = JSON.stringify({
+      model: "hy4",
+      stream: false,
+      messages: [
+        { role: "tool", tool_call_id: "t1", content: [{ type: "image_url", image_url: { url: img1 } }] },
+        { role: "tool", tool_call_id: "t2", content: [{ type: "image_url", image_url: { url: img2 } }] },
+        { role: "tool", tool_call_id: "t3", content: [{ type: "image_url", image_url: { url: img3 } }] },
+        { role: "tool", tool_call_id: "t4", content: [{ type: "image_url", image_url: { url: img4 } }] },
+      ],
+    })
+    assert.ok(originalBody.length > 4 * 1024 * 1024)
+
+    const loader = await loaderHook()(async () => AUTH)
+    const response = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": String(originalBody.length) },
+      body: originalBody,
+    })
+    assert.equal(response.status, 200)
+    assert.equal(calls.length, 1)
+    assert.ok(calls[0].init.body.length < 4 * 1024 * 1024, "出站体积应降到 4 MiB 以下")
+    assert.equal(calls[0].init.headers["content-length"], undefined)
+    assert.equal(calls[0].init.headers["Content-Length"], undefined)
+
+    const sent = JSON.parse(calls[0].init.body)
+    // flattenToolHistory：role:"tool" 换成 user，content 数组保留，前后各包一个文本块
+    assert.equal(sent.messages[0].role, "user")
+    assert.equal(sent.messages[0].content[0].text, "<tool_result id=t1>")
+    assert.deepEqual(sent.messages[0].content[1], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER })
+    assert.equal(sent.messages[0].content[2].text, "</tool_result>")
+    assert.equal(sent.messages[1].content[0].text, "<tool_result id=t2>")
+    assert.deepEqual(sent.messages[1].content[1], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER })
+    assert.match(sent.messages[2].content[1].image_url.url, /^data:image\/png;base64,/)
+    assert.match(sent.messages[3].content[1].image_url.url, /^data:image\/png;base64,/)
+  } finally {
+    globalThis.fetch = real
+  }
 })

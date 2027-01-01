@@ -13,7 +13,8 @@ import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, is
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { rotateQimei } from "../marvis/fingerprint.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
-import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
+import { InvalidImageError, normalizeMessages, pruneHistoricalImages } from "../marvis/images.mjs"
+import { randomBytes } from "node:crypto"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -36,6 +37,15 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 const MAIN_AUTO_SLOT = "main-auto"
 const ANTIDOWNGRADE_SLOT = "deepseek-v4-pro-external"
 const DOWNGRADE_INPUT_ERROR = /\b3000100\b|max input token error/i
+
+/** 一次请求最多打几次上游（防呆；正常路径最多 3 次：4100404 → 换 qimei → 4100406 → 降级 → 200） */
+const MAX_UPSTREAM_ATTEMPTS = 8
+/** 一次请求最多轮换几次 qimei36（上游对同一个 qimei36 只认 2 次请求，重试链上会被用光） */
+const MAX_QIMEI_ROTATIONS = 4
+/** 撞到 4100406 之后多久之内直接按「system 会被拦」处理（毫秒） */
+const SYSTEM_BLOCKED_TTL_MS = 10 * 60 * 1000
+/** 4100404 风控后的本地冷却：冷却期内不再打上游（每打一次都可能续期风控） */
+const RISK_COOLDOWN_MS = 5 * 60 * 1000
 
 /**
  * Marvis 的内容过滤拦的是「**system 首行 + 词对 + 单个空格**」（issue #22 / #26）。
@@ -64,11 +74,10 @@ const DOWNGRADE_INPUT_ERROR = /\b3000100\b|max input token error/i
  *   用户侧根本没有可改的地方），写死一家会在别家命中时把人带偏。
  */
 const CONTENT_FILTER_HINT =
-  "上游内容过滤拦截：系统提示词首句被当成了身份指纹（不是密钥或登录问题）。" +
-  "插件不再替你猜「哪句能过」—— 上游的黑名单一直在长，今天能过的改写明天就被加进去。" +
-  "首行请自己写一句：设置 → 插件 → 本插件「选项」把「提示词首行替换」换成你的话" +
-  "（别写任何 agent 产品名），再打开卡片上的「每个请求都改写首行」；只想被拦后兜底就保持默认。" +
-  "还是被拦就把 system 首行原样带到 QQ 群 451129479。"
+  "上游内容过滤拦截（403 非法请求，不是密钥或登录问题）。" +
+  "2026-12-29 起上游不再只拦「首行身份句」—— 任何非空的 system / developer 消息都会被拦" +
+  "（与内容无关），插件已自动把 system 降级成 user 消息重发；若仍被拦，把 system 首行原样带到 QQ 群 451129479。" +
+  "也可以继续在设置 → 插件 → 本插件「选项」的「提示词首行替换」里写自己的首句。"
 
 // ── 首行兜底（插件选项 firstLine）────────────────────────────────────
 //
@@ -259,6 +268,519 @@ function firstLineInBody(json) {
   return ""
 }
 
+// ── system → user 降级（2026-12-29 上游 4100406 新规）──────────────────
+//
+// 2026-12-29 直打上游实测（只改 messages 的 role，其余一个字节不动）：
+//   system 非空（任意文字，"hi" 也算）      → 403 {"code":4100406,"msg":"非法请求"}
+//   developer 非空                          → 403 {"code":4100406,"msg":"非法请求"}
+//   system 为空串 / 只有空白                 → 200
+//   user 角色里的同一段文字（含身份句）        → 200
+// ⇒ 上游不再看「首行词对」，而是只要消息里有非空的 system / developer 就拒。
+//   被拦后把 system 正文并进第一条 user 消息（保持 user/assistant 交替）再重试一次。
+
+/** 把 content（字符串或 content-block 数组）里的文本抽出来 */
+function textOfContent(content) {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content
+    .map((block) => (block && typeof block === "object" && typeof block.text === "string" ? block.text : ""))
+    .filter((t) => t !== "")
+    .join("\n")
+}
+
+/** 把 sysText 并进第一条 user 消息（没有 user 消息就补一条在最前面）；返回新数组 */
+function mergeSystemIntoFirstUser(messages, sysText, blockType = "text") {
+  const out = messages.slice()
+  const i = out.findIndex((m) => m && typeof m === "object" && m.role === "user")
+  if (i < 0) {
+    out.unshift({ role: "user", content: sysText })
+    return out
+  }
+  const user = out[i]
+  if (typeof user.content === "string") {
+    out[i] = { ...user, content: sysText + "\n\n" + user.content }
+  } else if (Array.isArray(user.content)) {
+    out[i] = { ...user, content: [{ type: blockType, text: sysText }, ...user.content] }
+  } else {
+    out[i] = { ...user, content: sysText }
+  }
+  return out
+}
+
+/**
+ * 把 system / developer 消息降级成 user 消息（三种协议都处理）。
+ *
+ *   chat（messages[]）          role=system / developer 的消息并进第一条 user
+ *   Anthropic（顶层 system）     字符串或 text 数据块数组并进第一条 user
+ *   responses（顶层 instructions）并进 input（字符串 / 数组第一条 user）
+ *
+ * @param {object} json 请求体
+ * @returns {object} 改过的**新对象**，或原对象（没得改）
+ */
+function demoteSystemToUser(json) {
+  if (!json || typeof json !== "object") return json
+  let out = json
+  let changed = false
+
+  // chat: messages[] 里的 system / developer
+  if (Array.isArray(out.messages)) {
+    const sysTexts = []
+    const rest = []
+    for (const m of out.messages) {
+      if (m && typeof m === "object" && (m.role === "system" || m.role === "developer")) {
+        const text = textOfContent(m.content)
+        if (text.trim()) sysTexts.push(text)
+      } else {
+        rest.push(m)
+      }
+    }
+    if (sysTexts.length > 0) {
+      out = { ...out, messages: mergeSystemIntoFirstUser(rest, sysTexts.join("\n\n"), "text") }
+      changed = true
+    }
+  }
+
+  // Anthropic：顶层 system（字符串或 text 数据块数组）
+  if (typeof out.system === "string" && out.system.trim()) {
+    const sysText = out.system
+    const { system: _drop, ...rest } = out
+    out = Array.isArray(rest.messages)
+      ? { ...rest, messages: mergeSystemIntoFirstUser(rest.messages, sysText, "text") }
+      : { ...rest, messages: [{ role: "user", content: sysText }] }
+    changed = true
+  } else if (Array.isArray(out.system)) {
+    const sysText = textOfContent(out.system)
+    if (sysText.trim()) {
+      const { system: _drop, ...rest } = out
+      out = Array.isArray(rest.messages)
+        ? { ...rest, messages: mergeSystemIntoFirstUser(rest.messages, sysText, "text") }
+        : { ...rest, messages: [{ role: "user", content: sysText }] }
+      changed = true
+    }
+  }
+
+  // Responses：顶层 instructions
+  if (typeof out.instructions === "string" && out.instructions.trim()) {
+    const sysText = out.instructions
+    const { instructions: _drop, ...rest } = out
+    if (typeof rest.input === "string") {
+      out = { ...rest, input: sysText + "\n\n" + rest.input }
+    } else if (Array.isArray(rest.input)) {
+      out = { ...rest, input: mergeSystemIntoFirstUser(rest.input, sysText, "input_text") }
+    } else {
+      out = { ...rest, input: [{ role: "user", content: sysText }] }
+    }
+    changed = true
+  }
+
+  return changed ? out : json
+}
+
+// ── tools → 提示词文本模拟（2027-01-01 上游 4100406 新规）────────────────
+//
+// 2027-01-01 直打上游实测（其它字段一个字节不动，所有模型都一样）：
+//   tools 非空（任意 schema）              → 403 {"code":4100406,"msg":"非法请求"}
+//   tools: []（空数组）                     → 200
+//   "Tools"（大写键）                       → 200，但模型收不到工具（只是绕过了检查）
+//   functions / extra_body.tools            → 200，同样不生效
+//   system 为空 + tools 非空                → 仍 403
+// ⇒ 上游把「带工具定义的请求」整类拒了。做法：把工具定义写进提示词文本，
+//   模型用 <tool_call>{...}</tool_call> 输出调用，插件再把响应翻译回 OpenAI 的 tool_calls。
+
+/** <tool_call>…</tool_call> 块（全局正则；用前记得把 lastIndex 归零） */
+const TOOL_CALL_RE = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g
+
+/** 从请求体里取出工具定义（兼容 chat 的 tools[].function 与扁平写法） */
+function toolDefsOf(tools) {
+  if (!Array.isArray(tools)) return []
+  const defs = []
+  for (const t of tools) {
+    if (!t || typeof t !== "object") continue
+    const fn = t.function && typeof t.function === "object" ? t.function : t
+    if (typeof fn.name !== "string" || !fn.name) continue
+    defs.push({
+      name: fn.name,
+      description: typeof fn.description === "string" ? fn.description : "",
+      parameters: fn.parameters ?? { type: "object", properties: {} },
+    })
+  }
+  return defs
+}
+
+/** 把工具定义写成提示词里的一段协议说明 */
+function toolInstruction(defs) {
+  return [
+    "# Tools",
+    "You can call the following tools. Their definitions (JSON Schema) are:",
+    JSON.stringify(defs),
+    "",
+    "When you decide to call a tool, output ONLY one or more tool calls in exactly this format, with no other text:",
+    "<tool_call>",
+    '{"name": "tool_name", "arguments": {"arg": "value"}}',
+    "</tool_call>",
+    "",
+    "Rules:",
+    '- "arguments" must be a JSON object matching the tool\'s parameters schema.',
+    "- You may output multiple <tool_call> blocks, one per call.",
+    "- Do not wrap the blocks in code fences. Do not add explanations around them.",
+    "- If no tool is needed, reply normally as text.",
+  ].join("\n")
+}
+
+/** 把一段文本插到第一条 user 消息的最前面（没有 user 消息就补一条） */
+function injectTextIntoFirstUser(messages, text, blockType = "text") {
+  const out = messages.slice()
+  const i = out.findIndex((m) => m && typeof m === "object" && m.role === "user")
+  if (i < 0) {
+    out.unshift({ role: "user", content: text })
+    return out
+  }
+  const u = out[i]
+  if (typeof u.content === "string") out[i] = { ...u, content: text + "\n\n" + u.content }
+  else if (Array.isArray(u.content)) out[i] = { ...u, content: [{ type: blockType, text }, ...u.content] }
+  else out[i] = { ...u, content: text }
+  return out
+}
+
+/**
+ * 把 chat 请求里的 tools 改写成提示词文本（返回新对象；没有 tools 或形状不认识时原样返回）。
+ * 同时去掉 tools / tool_choice / parallel_tool_calls / functions / function_call ——
+ * 上游只要看到非空 tools 就回 4100406。
+ */
+function emulateTools(json) {
+  if (!json || typeof json !== "object") return json
+  const defs = toolDefsOf(json.tools)
+  if (!defs.length || !Array.isArray(json.messages)) return json
+  const instr = toolInstruction(defs)
+  const {
+    tools: _t,
+    tool_choice: _c,
+    parallel_tool_calls: _p,
+    functions: _f,
+    function_call: _fc,
+    ...rest
+  } = json
+  return { ...rest, messages: injectTextIntoFirstUser(json.messages, instr, "text") }
+}
+
+// ── 工具历史摊平（4100406 续：历史里的 tool_calls / role:"tool" 也拦）────────
+//
+// loader-debug.log：403 的请求全是 payloadHasTools=false、payloadHasToolCall=true。
+// tools 已由 emulateTools 转成提示词、system 已由 demoteSystemToUser 降级，
+// 但 assistant.tool_calls 与 role:"tool" 原样留在 messages 里。
+// 上游只收 system/user/assistant，且 assistant 上不许有 tool_calls 字段。
+// 做法：tool_calls 摊成 <tool_call> 文本（与响应端 parseToolCallsFromText 同格式），
+//       role:"tool" 改成 user 的 <tool_result> 文本。
+
+function flattenToolHistory(json) {
+  if (!json || typeof json !== "object" || !Array.isArray(json.messages)) return json
+  let changed = false
+  const messages = json.messages.map((m) => {
+    if (!m || typeof m !== "object") return m
+    const rawCalls =
+      Array.isArray(m.tool_calls) && m.tool_calls.length
+        ? m.tool_calls
+        : m.function_call && typeof m.function_call === "object"
+          ? [{ function: m.function_call }]
+          : null
+    if (rawCalls) {
+      const blocks = rawCalls
+        .map((c) => {
+          const fn = c && typeof c === "object" ? (c.function && typeof c.function === "object" ? c.function : c) : {}
+          let args = fn.arguments ?? {}
+          if (typeof args === "string") {
+            try {
+              args = JSON.parse(args)
+            } catch {
+              args = { input: args }
+            }
+          }
+          return "<tool_call>\n" + JSON.stringify({ name: fn.name ?? "", arguments: args }) + "\n</tool_call>"
+        })
+        .join("\n")
+      const { tool_calls: _tc, function_call: _fc, ...rest } = m
+      if (Array.isArray(rest.content)) {
+        rest.content = [...rest.content, { type: "text", text: blocks }]
+      } else {
+        const prev = typeof rest.content === "string" ? rest.content : ""
+        rest.content = prev ? prev + "\n" + blocks : blocks
+      }
+      changed = true
+      return rest
+    }
+    if (m.role === "tool" || m.role === "function") {
+      const id = m.tool_call_id || m.name || ""
+      const open = `<tool_result${id ? ` id=${id}` : ""}>`
+      const close = "</tool_result>"
+      changed = true
+      // content 是数组（可能带图片）时保留块结构，只把角色换成 user 并包上文本标签
+      if (Array.isArray(m.content)) {
+        return { role: "user", content: [{ type: "text", text: open }, ...m.content, { type: "text", text: close }] }
+      }
+      const body = textOfContent(m.content)
+      return { role: "user", content: `${open}\n${body}\n${close}` }
+    }
+    return m
+  })
+  return changed ? { ...json, messages } : json
+}
+
+/** 从模型输出文本里解析出工具调用（<tool_call> 块 / 整段 JSON）；没有返回 null */
+function parseToolCallsFromText(text) {
+  if (typeof text !== "string") return null
+  const calls = []
+  const pushObj = (obj) => {
+    if (!obj) return
+    if (Array.isArray(obj)) {
+      for (const x of obj) pushObj(x)
+      return
+    }
+    if (typeof obj !== "object") return
+    if (Array.isArray(obj.tool_calls)) {
+      for (const c of obj.tool_calls) pushObj(c)
+      return
+    }
+    if (Array.isArray(obj.calls)) {
+      for (const c of obj.calls) pushObj(c)
+      return
+    }
+    const name = typeof obj.name === "string" ? obj.name : typeof obj.tool === "string" ? obj.tool : ""
+    if (!name) return
+    let args = obj.arguments ?? obj.parameters ?? obj.args ?? obj.input ?? {}
+    if (typeof args === "string") {
+      try {
+        args = JSON.parse(args)
+      } catch {
+        args = { input: args }
+      }
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) args = {}
+    calls.push({ name, arguments: args })
+  }
+  let m
+  TOOL_CALL_RE.lastIndex = 0
+  while ((m = TOOL_CALL_RE.exec(text))) {
+    const body = m[1].trim()
+    try {
+      pushObj(JSON.parse(body))
+    } catch {
+      /* 块里的 JSON 坏了就跳过 */
+    }
+  }
+  if (calls.length) return calls
+  // 整段就是一个 JSON（可能被 ``` 包着）
+  let t = text.trim()
+  if (t.startsWith("```")) t = t.replace(/^```[a-zA-Z]*\s*/, "").replace(/\s*```$/, "").trim()
+  if (t.startsWith("{") || t.startsWith("[")) {
+    try {
+      pushObj(JSON.parse(t))
+    } catch {
+      /* ignore */
+    }
+  }
+  return calls.length ? calls : null
+}
+
+/** 去掉文本里的 <tool_call> 块后剩下的部分（没有就返回空串） */
+function textWithoutToolCalls(text) {
+  if (typeof text !== "string") return ""
+  TOOL_CALL_RE.lastIndex = 0
+  return text.replace(TOOL_CALL_RE, "").trim()
+}
+
+function newToolCallId() {
+  return "call_" + randomBytes(12).toString("hex")
+}
+
+/** 非流式：把 choices[0].message.content 里的 <tool_call> 块翻成 message.tool_calls */
+function rewriteToolCallJson(text) {
+  let j
+  try {
+    j = JSON.parse(text)
+  } catch {
+    return text
+  }
+  const ch = j?.choices?.[0]
+  const msg = ch?.message
+  if (!msg || typeof msg.content !== "string") return text
+  const calls = parseToolCallsFromText(msg.content)
+  if (!calls || !calls.length) return text
+  const left = textWithoutToolCalls(msg.content)
+  msg.content = left || null
+  msg.tool_calls = calls.map((c) => ({
+    id: newToolCallId(),
+    type: "function",
+    function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
+  }))
+  ch.finish_reason = "tool_calls"
+  return JSON.stringify(j)
+}
+
+/** 把解析出来的工具调用合成一段 OpenAI SSE 流（delta.tool_calls + finish_reason=tool_calls） */
+function synthesizeToolCallSse(calls, content, meta, usage) {
+  const base = {
+    id: meta.id || "chatcmpl-" + randomBytes(8).toString("hex"),
+    object: "chat.completion.chunk",
+    created: meta.created || Math.floor(Date.now() / 1000),
+    model: meta.model || "",
+  }
+  const out = []
+  const left = textWithoutToolCalls(content)
+  if (left) out.push({ ...base, choices: [{ index: 0, delta: { content: left }, finish_reason: null }] })
+  calls.forEach((c, i) => {
+    out.push({
+      ...base,
+      choices: [
+        {
+          index: 0,
+          delta: { tool_calls: [{ index: i, id: newToolCallId(), type: "function", function: { name: c.name, arguments: "" } }] },
+          finish_reason: null,
+        },
+      ],
+    })
+    out.push({
+      ...base,
+      choices: [
+        {
+          index: 0,
+          delta: { tool_calls: [{ index: i, function: { arguments: JSON.stringify(c.arguments ?? {}) } }] },
+          finish_reason: null,
+        },
+      ],
+    })
+  })
+  const fin = { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }
+  if (usage) fin.usage = usage
+  out.push(fin)
+  return out.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n"
+}
+
+/**
+ * 流式：把上游 SSE 里的 <tool_call> 文本翻成 delta.tool_calls。
+ *
+ * 普通文本回复照旧流式透传（看到第一个非空白字符不是 `<` / `{` 就切回透传）；
+ * 只有看起来像工具调用的回复才会整段缓冲到结束再合成。
+ */
+function rewriteToolCallStream(response) {
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    async start(controller) {
+      const emit = (s) => controller.enqueue(encoder.encode(s))
+      let pending = ""
+      let mode = "undecided" // undecided | passthrough | buffered
+      const lines = []
+      let content = ""
+      const meta = { id: "", model: "", created: 0 }
+      let usage = null
+
+      const handleLine = (line) => {
+        if (mode === "passthrough") {
+          emit(line + "\n")
+          return
+        }
+        lines.push(line)
+        if (!line.startsWith("data:")) return
+        const payload = line.slice(5).trim()
+        if (!payload || payload === "[DONE]") return
+        let ev = null
+        try {
+          ev = JSON.parse(payload)
+        } catch {
+          return
+        }
+        if (!meta.id && ev.id) {
+          meta.id = ev.id
+          meta.model = ev.model || ""
+          meta.created = ev.created || 0
+        }
+        if (ev.usage) usage = ev.usage
+        const ch = ev.choices?.[0]
+        const delta = ch?.delta || {}
+        if (typeof delta.content === "string" && delta.content.length > 0) {
+          content += delta.content
+          if (mode === "undecided") {
+            const t = content.trimStart()
+            if (t.length > 0) {
+              if (t[0] === "<" || t[0] === "{") {
+                mode = "buffered"
+              } else {
+                mode = "passthrough"
+                for (const l of lines) emit(l + "\n")
+                lines.length = 0
+              }
+            }
+          }
+        }
+      }
+
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          pending += decoder.decode(value, { stream: true })
+          let idx
+          while ((idx = pending.indexOf("\n")) >= 0) {
+            const line = pending.slice(0, idx)
+            pending = pending.slice(idx + 1)
+            handleLine(line)
+          }
+        }
+        pending += decoder.decode()
+        if (pending.length) handleLine(pending)
+      } catch (err) {
+        controller.error(err)
+        return
+      }
+
+      if (mode === "buffered") {
+        const calls = parseToolCallsFromText(content)
+        if (calls && calls.length) {
+          // 原样保留非正文行（role 块 / reasoning_content 块 / 空行等），正文行与 finish 块换成合成的
+          for (const l of lines) {
+            if (!l.startsWith("data:")) {
+              emit(l + "\n")
+              continue
+            }
+            const payload = l.slice(5).trim()
+            if (!payload || payload === "[DONE]") continue
+            let ev = null
+            try {
+              ev = JSON.parse(payload)
+            } catch {
+              emit(l + "\n")
+              continue
+            }
+            const ch = ev.choices?.[0]
+            const delta = ch?.delta || {}
+            const isContent = typeof delta.content === "string" && delta.content.length > 0
+            if (!isContent && !(ch && ch.finish_reason)) emit(l + "\n")
+          }
+          emit(synthesizeToolCallSse(calls, content, meta, usage))
+        } else {
+          for (const l of lines) emit(l + "\n")
+        }
+      } else if (mode === "undecided") {
+        for (const l of lines) emit(l + "\n")
+      }
+      controller.close()
+    },
+  })
+  const headers = new Headers(response.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  return new Response(stream, { status: response.status, headers })
+}
+
+/** 上游 200 之后：如果这次请求用了工具模拟，就把响应里的 <tool_call> 翻回 tool_calls */
+async function rewriteEmulatedToolResponse(response) {
+  const ct = response.headers.get("content-type") ?? ""
+  if (/event-stream/i.test(ct) && response.body) return rewriteToolCallStream(response)
+  const text = await response.text()
+  return new Response(rewriteToolCallJson(text), { status: response.status, headers: response.headers })
+}
+
 
 /**
  * 构造一个错误 Response。
@@ -355,6 +877,12 @@ function credsOf(auth) {
 }
 
 export function loaderHook(input, options = {}) {
+  // 2026-12-29：上游 4100406 会拦下任何非空的 system / developer 消息（与内容无关）。
+  // 撞上一次之后，在 SYSTEM_BLOCKED_TTL_MS 内直接把 system 降级成 user 再发 ——
+  // 省掉一次必输的 403 往返（也省 qimei36 的 2 次配额）。每个 loaderHook 实例各一份，
+  // 不跨实例串状态（测试里每个用例都新建 loader，不会互相影响）。
+  let systemBlockedUntil = 0
+  let riskBlockedUntil = 0
   return async (getAuth) => {
     const auth = await getAuth()
     const initialCreds = credsOf(auth)
@@ -375,6 +903,16 @@ export function loaderHook(input, options = {}) {
         // 否则那两种协议下「每个请求都改写首行」等于空操作（issue #62）。
         if (!/\/(?:chat\/completions|messages|responses)\b(?!\/)/.test(url)) {
           return fetch(target, init)
+        }
+
+        // 4100404 风控冷却：冷却期内直接回 503，不再打上游（风控按设备/出口判，打了只会续期）
+        if (Date.now() < riskBlockedUntil) {
+          const left = Math.ceil((riskBlockedUntil - Date.now()) / 1000)
+          return errorResponse(
+            503,
+            "risk_blocked",
+            `上游风控冷却中（4100404），${left} 秒后再试。风控按设备 / 出口判，期间打上游只会续期。`,
+          )
         }
 
         /**
@@ -484,7 +1022,7 @@ export function loaderHook(input, options = {}) {
               503,
               "risk_blocked",
               "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口判的风控（不是登录失效、也不是密钥错）。"
-                + "插件已尝试自动轮换设备码并重签 uskey 重试；如果连续每次都是这句，说明这台机器 / 出口被盯上了 —— "
+                + "签名已由本机 Beacon SDK 现签（设备码固定，换不了）；如果连续每次都是这句，说明这台机器 / 出口被盯上了 —— "
                 + "停几分钟、别并发打，或换个网络出口（换账号没用：实测同一设备的多个账号会一起被拦）。"
                 + `原始返回：${errText.slice(0, 300)}`,
             )
@@ -543,6 +1081,12 @@ export function loaderHook(input, options = {}) {
                 json.tools = tools
                 changed = true
               }
+              // 先裁剪已积压的历史 base64 图片，避免反复校验/重编码几十 MB 的旧图。
+              const prePruned = pruneHistoricalImages(json.messages)
+              if (prePruned !== json.messages) {
+                json.messages = prePruned
+                changed = true
+              }
               try {
                 // 图片 URL / 裸 base64 / Anthropic image 显式归一为 data URI；
                 // 转换不了就本地 400，不再静默丢图或把无效输入交给上游。
@@ -556,6 +1100,12 @@ export function loaderHook(input, options = {}) {
                   return errorResponse(400, "invalid_image", `图片输入无效：${err.message}`)
                 }
                 throw err
+              }
+              // 远程 http(s) 图片下载展开为 data URI 后再兜底裁剪一次（对已裁剪的 base64 幂等）。
+              const postPruned = pruneHistoricalImages(json.messages)
+              if (postPruned !== json.messages) {
+                json.messages = postPruned
+                changed = true
               }
               // mode=always：用户明确要求「每个请求都换成我填的那句」
               if (firstLine.mode === "always") {
@@ -576,17 +1126,50 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
+        // 2027-01-01：上游把带 tools 的请求整类拒了（4100406 非法请求）。
+        // 把工具定义改写成提示词文本再发，响应里的 <tool_call> 块翻译回 tool_calls。
+        let emulatedTools = false
+        if (requestJson) {
+          const emu = emulateTools(requestJson)
+          if (emu !== requestJson) {
+            requestJson = emu
+            body = JSON.stringify(emu)
+            emulatedTools = true
+          }
+          // 2027-01-01 续：tools 转成提示词后仍然 403，且 403 的请求都带 tool_calls 历史。
+          // 把 assistant.tool_calls / role:"tool" 摊平成 <tool_call> / <tool_result> 文本。
+          const flat = flattenToolHistory(requestJson)
+          if (flat !== requestJson) {
+            requestJson = flat
+            body = JSON.stringify(flat)
+            emulatedTools = true
+          }
+        }
+
+        // 已经知道上游会拦 system / developer 消息（4100406）：这次直接降级后再发。
+        // 只在 TTL 内这么做；过了 TTL 再按原样试，万一上游把这条规则撤了能自动恢复。
+        if (requestJson && firstLine.mode !== "off" && Date.now() < systemBlockedUntil) {
+          const demoted = demoteSystemToUser(requestJson)
+          if (demoted !== requestJson) {
+            requestJson = demoted
+            body = JSON.stringify(demoted)
+          }
+        }
+
         // ── 出站执行 + 受控兜底重试（每次循环重新签发一次性 uskey）──
         let activeJson = requestJson
         let activeBody = body
         let activeModel = requestModel
         let triedFirstLine = false
+        let triedDemote = false
         let triedAntidowngrade = false
-        let triedRotateQimei = false
+        let rotateCount = 0
+        let attempts = 0
         let usedQimei = ""
         let previousFailure = null
 
-        while (true) {
+        while (attempts < MAX_UPSTREAM_ATTEMPTS) {
+          attempts += 1
           let response
           try {
             const out = await callUpstream(activeBody, activeModel)
@@ -600,11 +1183,29 @@ export function loaderHook(input, options = {}) {
             return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
           }
 
-          if (response.ok) return normalizeStreaming(response)
+          if (response.ok) {
+            const ok = normalizeStreaming(response)
+            return emulatedTools ? rewriteEmulatedToolResponse(ok) : ok
+          }
 
           // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
           const text = await readErrorText(response)
           const classified = classifyUpstreamError(response, text)
+
+          // 2026-12-29 实测：上游 403 `4100406 非法请求` 不再看 system 首行写的是什么 ——
+          // 只要带**非空的 system / developer 消息**就拦（"hi" 也一样）；同一段文字放进 user 消息就 200。
+          // 被拦时把 system 降级成 user 消息重试一次，并记下「system 会被拦」一段时间。
+          if (isContentFiltered(response, text) && !triedDemote && activeJson) {
+            const demoted = demoteSystemToUser(activeJson)
+            if (demoted !== activeJson) {
+              triedDemote = true
+              systemBlockedUntil = Date.now() + SYSTEM_BLOCKED_TTL_MS
+              previousFailure = classified
+              activeJson = demoted
+              activeBody = JSON.stringify(demoted)
+              continue
+            }
+          }
 
           // ⚠ 403 +「非法请求」一律按内容过滤处理，**不再看是否命中已知指纹**。
           //   理由：上游的指纹在持续扩大（英文 → 中文 → 还没见过的写法），按指纹判定永远漏；
@@ -628,8 +1229,8 @@ export function loaderHook(input, options = {}) {
             }
           }
 
-          if (RISK_BLOCK.test(text) && !triedRotateQimei) {
-            triedRotateQimei = true
+          if (RISK_BLOCK.test(text) && rotateCount < MAX_QIMEI_ROTATIONS) {
+            rotateCount += 1
             const nextQimei = await rotateQimei(creds.openid, { failedQimei: usedQimei, budgetMs: 10_000 })
             if (nextQimei) {
               previousFailure = classified
@@ -654,11 +1255,14 @@ export function loaderHook(input, options = {}) {
             continue
           }
 
+          if (RISK_BLOCK.test(text)) riskBlockedUntil = Date.now() + RISK_COOLDOWN_MS
           return classified
         }
+
+        return previousFailure ?? errorResponse(503, "upstream_unreachable", "上游重试次数用尽")
       },
     }
   }
 }
 
-export { DEFAULT_MODEL, credsOf }
+export { DEFAULT_MODEL, credsOf, demoteSystemToUser }

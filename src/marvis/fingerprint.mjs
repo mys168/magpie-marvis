@@ -327,6 +327,20 @@ async function fetchFreshQimei({ budgetMs = 10_000, exclude = "" } = {}) {
 export async function pairOf(busInfo, opts = {}) {
   const openid = String(opts.openid || openidOfBusInfo(busInfo) || "")
   const businessId = opts.businessId ?? "7800255"
+  // 2027-01-01：本地现签的 uskey 上游现在回 4100406（非法请求），有 native Beacon SDK 时
+  // 优先用 SDK 现签（真签名 → 只会遇到 4100404 风控）。测试注入 qimei 生成器时保持本地路径。
+  if (busInfo && !customQimeiGenerator) {
+    const beacon = tryBeacon()
+    if (beacon) {
+      try {
+        const q = String(beacon.getQimei() ?? "")
+        const u = String(beacon.getUskey(businessId, busInfo) ?? "")
+        if (u && u !== "null" && u.length >= 100) return { qimei36: q, uskey: u }
+      } catch {
+        /* 落到本地路径 */
+      }
+    }
+  }
   if (busInfo && openid && localQimeiEnabled()) {
     let qimei = qimeiCache.get(openid) || ""
     if (!qimei) {
@@ -365,6 +379,8 @@ export async function pairOf(busInfo, opts = {}) {
 export async function rotateQimei(openid, { failedQimei = "", budgetMs = 10_000 } = {}) {
   const id = String(openid || "")
   if (!id || !localQimeiEnabled()) return ""
+  // Beacon SDK 的设备码固定换不了；本地现签的 uskey 上游已判 4100406，换 qimei 也白换
+  if (!customQimeiGenerator && tryBeacon()) return ""
   const current = qimeiCache.get(id) || ""
   if (failedQimei && current && current.toLowerCase() !== String(failedQimei).trim().toLowerCase()) {
     return current

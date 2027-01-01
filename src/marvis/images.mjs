@@ -15,6 +15,105 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 const DOWNLOAD_TIMEOUT_MS = 20_000
 const SUPPORTED_MIME = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
 
+/** 单请求历史图片总大小触发裁剪阈值（按 JSON 字符数 / base64 长度计） */
+export const DEFAULT_IMAGE_TRIGGER_BYTES = 4 * 1024 * 1024
+/** 裁剪后保留历史图片的目标预算（优先保留最新一轮 + 连续近期历史） */
+export const DEFAULT_IMAGE_TARGET_BYTES = Math.floor(2.5 * 1024 * 1024)
+/** 被省略的历史图片占位文本 */
+export const PRUNED_IMAGE_PLACEHOLDER = "[历史图片已省略以控制 Marvis 请求体积，如需核对细节请重新查看]"
+
+function imagePartBytes(part) {
+  if (!part || typeof part !== "object" || Array.isArray(part)) return null
+  if (part.type === "image_url" || part.type === "input_image") {
+    const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url
+    return typeof url === "string" ? url.length : 0
+  }
+  if (part.type === "image") {
+    const data = part.source?.data ?? part.source?.url ?? ""
+    return typeof data === "string" ? data.length : 0
+  }
+  return null
+}
+
+/**
+ * 裁剪对话里积压的历史图片，避免长会话反复重传超大 base64 触发 Marvis 503/4100404。
+ *
+ * 规则：
+ *   1. 图片总数 <= 1 或总长度 <= triggerBytes：原样返回（不破坏引用与单图校验）。
+ *   2. 永远保留最新一张图；最新带图消息里的其余图片在 triggerBytes 内尽量保留。
+ *   3. 向前继续保留连续的历史图片，直到超过 targetBytes 即停止（保证近期上下文连贯与缓存稳定）。
+ *   4. 被裁剪的图片原位替换为轻量 text 占位，绝不产生空 content 数组。
+ */
+export function pruneHistoricalImages(
+  messages,
+  {
+    triggerBytes = DEFAULT_IMAGE_TRIGGER_BYTES,
+    targetBytes = DEFAULT_IMAGE_TARGET_BYTES,
+    placeholder = PRUNED_IMAGE_PLACEHOLDER,
+  } = {},
+) {
+  if (!Array.isArray(messages)) return messages
+  const entries = []
+  let totalBytes = 0
+  for (let msgIdx = 0; msgIdx < messages.length; msgIdx += 1) {
+    const message = messages[msgIdx]
+    if (!message || typeof message !== "object" || !Array.isArray(message.content)) continue
+    for (let partIdx = 0; partIdx < message.content.length; partIdx += 1) {
+      const bytes = imagePartBytes(message.content[partIdx])
+      if (bytes === null) continue
+      entries.push({ msgIdx, partIdx, bytes })
+      totalBytes += bytes
+    }
+  }
+  if (entries.length <= 1 || totalBytes <= triggerBytes) return messages
+
+  const keepSet = new Set()
+  const lastIdx = entries.length - 1
+  const lastMsgIdx = entries[lastIdx].msgIdx
+  keepSet.add(lastIdx)
+  let keptBytes = entries[lastIdx].bytes
+
+  let i = lastIdx - 1
+  while (i >= 0 && entries[i].msgIdx === lastMsgIdx) {
+    if (keptBytes + entries[i].bytes <= triggerBytes) {
+      keepSet.add(i)
+      keptBytes += entries[i].bytes
+    }
+    i -= 1
+  }
+  for (; i >= 0; i -= 1) {
+    if (keptBytes + entries[i].bytes <= targetBytes) {
+      keepSet.add(i)
+      keptBytes += entries[i].bytes
+    } else {
+      break
+    }
+  }
+
+  if (keepSet.size === entries.length) return messages
+
+  const prunedByMsg = new Map()
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    if (keepSet.has(idx)) continue
+    const { msgIdx, partIdx } = entries[idx]
+    let set = prunedByMsg.get(msgIdx)
+    if (!set) {
+      set = new Set()
+      prunedByMsg.set(msgIdx, set)
+    }
+    set.add(partIdx)
+  }
+
+  return messages.map((message, msgIdx) => {
+    const prunedParts = prunedByMsg.get(msgIdx)
+    if (!prunedParts) return message
+    const content = message.content.map((part, partIdx) =>
+      prunedParts.has(partIdx) ? { type: "text", text: placeholder } : part,
+    )
+    return { ...message, content }
+  })
+}
+
 function fail(message) {
   throw new InvalidImageError(message)
 }

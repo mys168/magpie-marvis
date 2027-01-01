@@ -245,7 +245,7 @@ test("loaderHook 遇到 4100404 自动轮换 qimei36 并重签 uskey 重试一�
   }
 })
 
-test("loaderHook 遇到持续 4100404 只轮换一次后返回 503 risk_blocked", async () => {
+test("loaderHook 遇到持续 4100404 轮换到上限后返回 503 risk_blocked", async () => {
   const realFetch = globalThis.fetch
   let count = 0
   let qSeq = 0
@@ -269,7 +269,9 @@ test("loaderHook 遇到持续 4100404 只轮换一次后返回 503 risk_blocked"
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "main-auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
     })
-    assert.equal(count, 2, "只允许自动换设备码重试一次")
+    // 2026-12-29：重试链变长（4100404 → 换码 → 4100406 → system 降级 → 200），
+    // 每次 qimei36 只认 2 次请求，所以一次请求内允许多轮换几次，但仍有上限（4 次 → 共 5 次出网）。
+    assert.equal(count, 5, "最多自动换设备码 4 次（5 次出网）后停止")
     assert.equal(res.status, 503)
     const out = await res.json()
     assert.equal(out.error.code, "risk_blocked")

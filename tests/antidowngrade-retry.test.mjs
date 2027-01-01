@@ -1,4 +1,4 @@
-// tests/antidowngrade-retry.test.mjs —— main-auto 误降级触发 3000100 (max input token error) 时自动切换防降级槽位重试
+﻿// tests/antidowngrade-retry.test.mjs —— main-auto 误降级触发 3000100 (max input token error) 时自动切换防降级槽位重试
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -124,7 +124,7 @@ test("已是 deepseek-v4-pro-external 或非 main-auto 槽位收到 400 3000100 
   }
 })
 
-test("与 403 首行兜底可双向组合：先 403 换首行、再 3000100 切防降级（保留新首行）", async () => {
+test("与 403 降级可双向组合：先 403 把 system 降级成 user、再 3000100 切防降级", async () => {
   const s = stubFetch((_url, _init, n) => {
     if (n === 1) return errJson(403, { code: 4100406, msg: "非法请求" })
     if (n === 2) return errJson(400, { code: 3000100, msg: "max input token error" })
@@ -142,13 +142,16 @@ test("与 403 首行兜底可双向组合：先 403 换首行、再 3000100 切�
     assert.equal(b1.model, "main-auto")
     assert.equal(b2.model, "main-auto")
     assert.equal(b3.model, "deepseek-v4-pro-external")
-    assert.ok(b3.messages[0].content.startsWith("You are Marvis,"), "切防降级后仍应保留已替换的首行")
+    assert.equal(b2.messages[0].role, "user", "403 后 system 已被降级成 user 消息")
+    assert.ok(b3.messages[0].content.includes("You are an AI agent powered by DeepSeek Harness."),
+      "切防降级后仍应保留 system 正文",
+    )
   } finally {
     s.restore()
   }
 })
 
-test("反向组合：先 3000100 切防降级、再 403 非法请求时保留 deepseek-v4-pro-external 换首行重试", async () => {
+test("反向组合：先 3000100 切防降级、再 403 非法请求时保留 deepseek-v4-pro-external 并降级 system 重试", async () => {
   const s = stubFetch((_url, _init, n) => {
     if (n === 1) return errJson(400, { code: 3000100, msg: "max input token error" })
     if (n === 2) return errJson(403, { code: 4100406, msg: "非法请求" })
@@ -163,8 +166,9 @@ test("反向组合：先 3000100 切防降级、再 403 非法请求时保留 de
     const b2 = JSON.parse(s.calls[1].init.body)
     const b3 = JSON.parse(s.calls[2].init.body)
     assert.equal(b2.model, "deepseek-v4-pro-external")
-    assert.equal(b3.model, "deepseek-v4-pro-external", "首行兜底重试不得退回 main-auto")
-    assert.ok(b3.messages[0].content.startsWith("You are Marvis,"))
+    assert.equal(b3.model, "deepseek-v4-pro-external", "降级重试不得退回 main-auto")
+    assert.equal(b3.messages[0].role, "user")
+    assert.ok(b3.messages[0].content.includes("You are an AI agent powered by DeepSeek Harness."))
   } finally {
     s.restore()
   }
